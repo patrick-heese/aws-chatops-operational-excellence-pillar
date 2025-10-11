@@ -1,0 +1,525 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  ChatOpsBot (Operational Excellence) - Slack integration via Amazon Q Developer in chat applications,
+  SNS notifications, EventBridge routing, optional EC2 alarm, least-privilege channel role, and optional S3+CloudFront (OAC) dashboard.
+
+Parameters:
+  ConfigurationName:
+    Type: String
+    Default: chatops
+    Description: Friendly name shown in the Amazon Q (Chatbot) channel configuration.
+
+  SlackWorkspaceId:
+    Type: String
+    Description: Slack Workspace ID (starts with T...). You get this after authorizing the workspace.
+
+  SlackChannelId:
+    Type: String
+    Description: Slack Channel ID (starts with C...) for the notifications/commands.
+
+  SnsEmail:
+    Type: String
+    Default: ''
+    Description: Optional email to subscribe for test notifications (leave blank to skip).
+
+  CreateTestEC2Instance:
+    Type: String
+    Default: 'false'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: If 'true', create a minimal SSM-enabled AL2023 instance and auto-create a CPU alarm.
+
+  ExistingInstanceId:
+    Type: String
+    Default: ''
+    Description: If you already have an EC2 to monitor, put its instance-id here (overrides CreateTestEC2Instance for the alarm).
+
+  AlarmCpuThreshold:
+    Type: Number
+    Default: 70
+    MinValue: 1
+    MaxValue: 100
+    Description: CPUUtilization threshold (%) for the CloudWatch alarm.
+
+  CreateFrontend:
+    Type: String
+    Default: 'true'
+    AllowedValues:
+      - 'true'
+      - 'false'
+    Description: If 'true', create S3 bucket + CloudFront (OAC) static site (index.html).
+
+  DashboardBucketName:
+    Type: String
+    Default: ''
+    Description: Optional bucket name for the dashboard. Leave blank to auto-generate account/region-unique name.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Default: ''
+    Description: >
+      VPC ID used when CreateTestEC2Instance=true (for the SecurityGroup). Provide the default VPC ID
+      of this Region if you plan to create the test EC2. Leave blank if you won't create the test EC2.
+
+Conditions:
+  HasEmail:
+    !Not
+      - !Equals
+        - !Ref SnsEmail
+        - ''
+
+  CreateEC2:
+    !Equals
+      - !Ref CreateTestEC2Instance
+      - 'true'
+
+  HasExistingInstance:
+    !Not
+      - !Equals
+        - !Ref ExistingInstanceId
+        - ''
+
+  HasVpcId:
+    !Not
+      - !Equals
+        - !Ref VpcId
+        - ''
+
+  CreateEC2WithVpc:
+    !And
+      - !Condition CreateEC2
+      - !Condition HasVpcId
+
+  MakeAlarm:
+    !Or
+      - !Condition CreateEC2
+      - !Condition HasExistingInstance
+
+  WantFrontend:
+    !Equals
+      - !Ref CreateFrontend
+      - 'true'
+
+  UseGeneratedBucketName:
+    !And
+      - !Condition WantFrontend
+      - !Equals
+        - !Ref DashboardBucketName
+        - ''
+
+Resources:
+
+  # ---------- SNS (alerts hub) ----------
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: ChatOps Alerts
+      TopicName:
+        !Sub
+          - chatops-alerts-${AccountId}-${Region}
+          - AccountId: !Ref AWS::AccountId
+            Region: !Ref AWS::Region
+
+  AlertsTopicEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasEmail
+    Properties:
+      Protocol: email
+      TopicArn: !Ref AlertsTopic
+      Endpoint: !Ref SnsEmail
+
+  # ---------- Demo Lambda (invoked from Slack via Q/Chatbot) ----------
+  LambdaExecRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        !Sub
+          - chatops-demo-lambda-role-${Stack}
+          - Stack: !Ref AWS::StackName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: LambdaAssume
+            Effect: Allow
+            Principal:
+              Service:
+                - lambda.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      Policies:
+        - PolicyName: lambda-logs-min
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: Logs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+
+  RestartFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName:
+        !Sub
+          - chatops-RestartMyLambda-${Stack}
+          - Stack: !Ref AWS::StackName
+      Description: Demo function invoked from Slack via Amazon Q (Chatbot)
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecRole.Arn
+      Timeout: 10
+      Code:
+        ZipFile: |
+          def lambda_handler(event, context):
+              return {
+                  "statusCode": 200,
+                  "body": "Lambda triggered from Slack via Amazon Q (Chatbot)."
+              }
+
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName:
+        !Sub
+          - /aws/lambda/${Func}
+          - Func: !Ref RestartFunction
+      RetentionInDays: 14
+
+  # ---------- Slack channel config & least-privilege role ----------
+  ChatbotChannelRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName:
+        !Sub
+          - chatops-slack-channel-role-${Stack}
+          - Stack: !Ref AWS::StackName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowQToAssume
+            Effect: Allow
+            Principal:
+              Service:
+                - q.amazonaws.com
+                - chatbot.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/ReadOnlyAccess
+        - arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+      Policies:
+        - PolicyName: chatops-guardrails-min
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Sid: LogsReadDemoFunctionOnly
+                Effect: Allow
+                Action:
+                  - logs:DescribeLogGroups
+                  - logs:DescribeLogStreams
+                  - logs:FilterLogEvents
+                Resource:
+                  - !Sub
+                      - arn:${Partition}:logs:${Region}:${Account}:log-group:/aws/lambda/${Func}:*
+                      - Partition: !Ref AWS::Partition
+                        Region: !Ref AWS::Region
+                        Account: !Ref AWS::AccountId
+                        Func: !Ref RestartFunction
+              - Sid: InvokeOnlyDemoLambda
+                Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt RestartFunction.Arn
+
+  SlackChannelConfig:
+    Type: AWS::Chatbot::SlackChannelConfiguration
+    Properties:
+      ConfigurationName: !Ref ConfigurationName
+      IamRoleArn: !GetAtt ChatbotChannelRole.Arn
+      SlackWorkspaceId: !Ref SlackWorkspaceId
+      SlackChannelId: !Ref SlackChannelId
+      LoggingLevel: INFO
+      UserRoleRequired: false
+      SnsTopicArns:
+        - !Ref AlertsTopic
+      GuardrailPolicies:
+      - arn:aws:iam::aws:policy/ReadOnlyAccess
+      - arn:aws:iam::aws:policy/CloudWatchReadOnlyAccess
+      - arn:aws:iam::aws:policy/AmazonQDeveloperAccess  
+
+  # ---------- Optional EC2 test instance (SSM-only) + CPU alarm ----------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Condition: CreateEC2WithVpc
+    Properties:
+      RoleName:
+        !Sub
+          - chatops-test-ec2-role-${Stack}
+          - Stack: !Ref AWS::StackName
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: EC2Assume
+            Effect: Allow
+            Principal:
+              Service:
+                - ec2.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: CreateEC2WithVpc
+    Properties:
+      Roles:
+        - !Ref InstanceRole
+      InstanceProfileName:
+        !Sub
+          - chatops-test-ec2-profile-${Stack}
+          - Stack: !Ref AWS::StackName
+
+  InstanceSG:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateEC2WithVpc
+    Properties:
+      GroupDescription: No inbound; allow all egress
+      VpcId: !Ref VpcId
+      SecurityGroupEgress:
+        - IpProtocol: -1
+          CidrIp: 0.0.0.0/0
+
+  TestInstance:
+    Type: AWS::EC2::Instance
+    Condition: CreateEC2WithVpc
+    Properties:
+      IamInstanceProfile: !Ref InstanceProfile
+      ImageId:
+        Fn::Sub: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      InstanceType: t3.micro
+      SecurityGroupIds:
+        - !Ref InstanceSG
+      Tags:
+        - Key: Name
+          Value:
+            !Sub
+              - chatopsbot-test-instance-${Stack}
+              - Stack: !Ref AWS::StackName
+
+  CpuAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MakeAlarm
+    Properties:
+      AlarmName:
+        !Sub
+          - ChatOps-HighCPU-${Stack}
+          - Stack: !Ref AWS::StackName
+      AlarmDescription: High CPU alarm routed to Slack via SNS
+      Namespace: AWS/EC2
+      MetricName: CPUUtilization
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: !Ref AlarmCpuThreshold
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      Dimensions:
+        - Name: InstanceId
+          Value:
+            !If
+              - HasExistingInstance
+              - !Ref ExistingInstanceId
+              - !If
+                - CreateEC2WithVpc
+                - !Ref TestInstance
+                - i-INVALID
+      AlarmActions:
+        - !Ref AlertsTopic
+
+  # ---------- EventBridge -> SNS for EC2 state change signals ----------
+  Ec2StateChangeRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Route EC2 state-change notifications to SNS (then Slack)
+      State: ENABLED
+      EventPattern:
+        source:
+          - aws.ec2
+        detail-type:
+          - EC2 Instance State-change Notification
+        detail:
+          state:
+            - stopped
+            - terminated
+            - shutting-down
+      Targets:
+        - Id: SnsTarget
+          Arn: !Ref AlertsTopic
+
+  # ---------- SNS TopicPolicy (EventBridge + CloudWatch + Chatbot) ----------
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlertsTopic
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowEventBridgePublish
+            Effect: Allow
+            Principal:
+              Service:
+                - events.amazonaws.com
+            Action:
+              - sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !GetAtt Ec2StateChangeRule.Arn
+
+          - Sid: AllowCloudWatchAlarmsPublish
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudwatch.amazonaws.com
+            Action:
+              - sns:Publish
+            Resource: !Ref AlertsTopic
+
+          - Sid: AllowChatbotSubscribeAndReceive
+            Effect: Allow
+            Principal:
+              Service:
+                - chatbot.amazonaws.com
+            Action:
+              - sns:Subscribe
+              - sns:Receive
+            Resource: !Ref AlertsTopic
+
+  # ---------- OPTIONAL: S3 + CloudFront (OAC) static dashboard ----------
+  DashboardBucket:
+    Type: AWS::S3::Bucket
+    Condition: WantFrontend
+    Properties:
+      BucketName:
+        !If
+          - UseGeneratedBucketName
+          - !Sub
+              - chatops-frontend-${AccountId}-${Region}
+              - AccountId: !Ref AWS::AccountId
+                Region: !Ref AWS::Region
+          - !Ref DashboardBucketName
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  CloudFrontOAC:
+    Type: AWS::CloudFront::OriginAccessControl
+    Condition: WantFrontend
+    Properties:
+      OriginAccessControlConfig:
+        Name:
+          !Sub
+            - oac-${Stack}
+            - Stack: !Ref AWS::StackName
+        Description: OAC for S3 origin
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  DashboardDistribution:
+    Type: AWS::CloudFront::Distribution
+    Condition: WantFrontend
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        DefaultRootObject: index.html
+        Origins:
+          - Id: s3-origin
+            DomainName: !GetAtt DashboardBucket.RegionalDomainName
+            S3OriginConfig: {}
+            OriginAccessControlId: !Ref CloudFrontOAC
+        DefaultCacheBehavior:
+          TargetOriginId: s3-origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          ForwardedValues:
+            QueryString: false
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        PriceClass: PriceClass_100
+
+  BucketPolicyForCloudFront:
+    Type: AWS::S3::BucketPolicy
+    Condition: WantFrontend
+    Properties:
+      Bucket: !Ref DashboardBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowCFGetOnlyFromThisDistribution
+            Effect: Allow
+            Principal:
+              Service:
+                - cloudfront.amazonaws.com
+            Action:
+              - s3:GetObject
+            Resource:
+              !Sub
+                - ${BucketArn}/*
+                - BucketArn: !GetAtt DashboardBucket.Arn
+            Condition:
+              StringEquals:
+                AWS:SourceArn:
+                  !Sub
+                    - arn:${Partition}:cloudfront::${Account}:distribution/${Dist}
+                    - Partition: !Ref AWS::Partition
+                      Account: !Ref AWS::AccountId
+                      Dist: !Ref DashboardDistribution
+
+Outputs:
+  SlackChannelConfigurationArn:
+    Description: Slack channel config ARN
+    Value: !Ref SlackChannelConfig
+
+  AlertsTopicArn:
+    Description: SNS Alerts topic ARN
+    Value: !Ref AlertsTopic
+
+  DemoLambdaName:
+    Description: Name of the demo Lambda you can invoke from Slack
+    Value: !Ref RestartFunction
+
+  AlarmName:
+    Condition: MakeAlarm
+    Description: CloudWatch Alarm name
+    Value: !Ref CpuAlarm
+
+  TestInstanceId:
+    Condition: CreateEC2WithVpc
+    Description: Optional test EC2 instance id
+    Value: !Ref TestInstance
+
+  DashboardURL:
+    Condition: WantFrontend
+    Description: CloudFront URL for the (optional) dashboard
+    Value:
+      !Sub
+        - https://${Domain}
+        - Domain: !GetAtt DashboardDistribution.DomainName

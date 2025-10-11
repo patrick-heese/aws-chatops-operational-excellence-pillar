@@ -1,0 +1,42 @@
+[
+  {
+    "ParameterKey": "ConfigurationName",
+    "ParameterValue": "chatops"
+  },
+  {
+    "ParameterKey": "SlackWorkspaceId",
+    "ParameterValue": "T0123456789"
+  },
+  {
+    "ParameterKey": "SlackChannelId",
+    "ParameterValue": "C0123456789"
+  },
+  {
+    "ParameterKey": "SnsEmail",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "CreateTestEC2Instance",
+    "ParameterValue": "false"
+  },
+  {
+    "ParameterKey": "ExistingInstanceId",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "AlarmCpuThreshold",
+    "ParameterValue": "70"
+  },
+  {
+    "ParameterKey": "CreateFrontend",
+    "ParameterValue": "true"
+  },
+  {
+    "ParameterKey": "DashboardBucketName",
+    "ParameterValue": ""
+  },
+  {
+    "ParameterKey": "VpcId",
+    "ParameterValue": ""
+  }
+]
