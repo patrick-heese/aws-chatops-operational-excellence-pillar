@@ -52,8 +52,11 @@ Parameters:
 
   DashboardBucketName:
     Type: String
-    Default: ''
-    Description: Optional bucket name for the dashboard. Leave blank to auto-generate account/region-unique name.
+    Description: Bucket name for the dashboard. Leave blank to auto-generate account/region-unique name.
+    AllowedPattern: '(^$)|(^[a-z0-9][a-z0-9.-]*[a-z0-9]$)'
+    MinLength: 0
+    MaxLength: 63
+    ConstraintDescription: 'Leave blank, or use a valid S3 bucket name (3-63 chars, lowercase, numbers, dots, hyphens).'
 
   VpcId:
     Type: AWS::EC2::VPC::Id
@@ -182,6 +185,8 @@ Resources:
 
   LambdaLogGroup:
     Type: AWS::Logs::LogGroup
+    DeletionPolicy: Delete
+    UpdateReplacePolicy: Delete
     Properties:
       LogGroupName:
         !Sub
@@ -299,8 +304,7 @@ Resources:
     Condition: CreateEC2WithVpc
     Properties:
       IamInstanceProfile: !Ref InstanceProfile
-      ImageId:
-        Fn::Sub: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
+      ImageId: "{{resolve:ssm:/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64}}"
       InstanceType: t3.micro
       SecurityGroupIds:
         - !Ref InstanceSG
@@ -391,14 +395,15 @@ Resources:
               - sns:Publish
             Resource: !Ref AlertsTopic
 
-          - Sid: AllowChatbotSubscribeAndReceive
+          - Sid: AllowChatbotSubscribe
             Effect: Allow
             Principal:
               Service:
                 - chatbot.amazonaws.com
             Action:
               - sns:Subscribe
-              - sns:Receive
+              - sns:GetTopicAttributes
+              - sns:ListSubscriptionsByTopic
             Resource: !Ref AlertsTopic
 
   # ---------- OPTIONAL: S3 + CloudFront (OAC) static dashboard ----------
